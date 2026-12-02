@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.13)
-project(idz-4 VERSION 0.4.0 LANGUAGES C)
+project(idz-5 VERSION 0.5.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -40,3 +40,12 @@ si_program(si-alien apps/participant.c ROLE=ACTOR_ALIEN)
 
 target_sources(si-server PRIVATE src/spectators.c)
 si_program(si-observer apps/observer.c)
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME udp-game COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/network.py" "$<TARGET_FILE_DIR:si-server>")
+    endif()
+endif()

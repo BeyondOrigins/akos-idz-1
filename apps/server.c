@@ -1,86 +1,172 @@
-#include <errno.h>
-#include <poll.h>
+#include "field.h"
+#include "protocol.h"
+#include "signals.h"
+#include "spectators.h"
 #include <signal.h>
-#include <stdarg.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <time.h>
 #include <unistd.h>
 
-#include "../include/config.h"
-#include "../include/field.h"
-#include "../include/render.h"
-#include "../include/spectators.h"
-#include "../include/protocol.h"
-#include "../include/signals.h"
-#include "../include/world.h"
-
-#define MAX_PENDING 64
-#define POLL_SLICE_MS 200
-
 typedef struct {
-    int fd;
-    char addr[24];
-    bool awaiting;
+    struct sockaddr_in addr;
+    uint32_t session;
+    long seen;
     bool replied;
-    size_t received;
-    unsigned char packet[sizeof(MessageHeader) + sizeof(Reply)];
     Reply reply;
-} Link;
-
-typedef struct {
-    int fd;
-    char addr[24];
-    size_t received;
-    unsigned char packet[sizeof(MessageHeader) + sizeof(Hello)];
+    char* frame;
+    size_t frame_size;
+    uint32_t frame_id;
 } Peer;
 
 static World world;
-static Link links[MAX_ACTORS];
-static Peer pending[MAX_PENDING];
-static int listen_fd = -1;
-static bool game_started;
+static Peer peers[MAX_ACTORS + MAX_SPECTATORS];
+static int fd;
+static uint32_t phase, frame_id;
+static bool active_phase;
+static unsigned char snapshot[SNAPSHOT_CAP];
+static size_t snapshot_size, frame_size;
+static char* frame;
+static char result[256];
 
-static unsigned char snapshot[sizeof(SnapshotHeader) + sizeof(Alien) * MAX_ALIENS +
-                              sizeof(Projectile) * MAX_SHOTS + MAX_CELLS];
-void say(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-
-void say(const char* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    vprintf(fmt, args);
-    va_end(args);
-    putchar('\n');
-    fflush(stdout);
-}
-
-int vacant_count(void) {
-    int count = 0;
-    for (int i = 0; i < world.actor_count; i++) {
-        if (world.actors[i].running && links[i].fd < 0) {
-            count++;
-        }
+static void release(int i) {
+    if (i < world.actor_count && world.actors[i].running) {
+        char name[64];
+        actor_name(&world, i, name, sizeof(name));
+        printf("Отключился клиент «%s», место %d свободно\n", name, i);
     }
-    return count;
+    free(peers[i].frame);
+    peers[i].frame = NULL;
+    peers[i].session = 0;
 }
 
-void raise_fd_limit(int needed) {
-    struct rlimit limit;
-    if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur >= (rlim_t)needed) {
+static void register_peer(Packet p, struct sockaddr_in addr, int count) {
+    int i;
+    int free_slot = -1;
+    for (i = 0; i < count; i++) {
+        Peer* peer = &peers[i];
+        if (peer->session == p.session && peer->addr.sin_port == addr.sin_port &&
+            peer->addr.sin_addr.s_addr == addr.sin_addr.s_addr)
+            break;
+        int role = i < world.actor_count ? (int)world.actors[i].kind : ROLE_OBSERVER;
+        if (free_slot < 0 && !peer->session && role == p.role &&
+            (i >= world.actor_count || world.actors[i].running))
+            free_slot = i;
+    }
+    if (i == count) {
+        if (free_slot < 0 || result[0]) {
+            p.type = BUSY;
+            net_send(fd, &addr, &p, 0);
+            return;
+        }
+        i = free_slot;
+        peers[i].addr = addr;
+        peers[i].session = p.session;
+        if (i < world.actor_count)
+            world.actors[i].connections++;
+        printf("Подключён %s, место %d\n",
+               i < world.actor_count ? actor_kind_name(world.actors[i].kind) : "наблюдатель", i);
+    }
+    peers[i].seen = now_ms();
+    p.index = i;
+    p.type = WELCOME;
+    memcpy(p.body, &world.cfg, sizeof(world.cfg));
+    net_send(fd, &addr, &p, sizeof(world.cfg));
+    return;
+}
+
+static void service(int timeout) {
+    int count = world.actor_count + MAX_SPECTATORS;
+    long now = now_ms();
+    for (int i = 0; i < count; i++) {
+        if (peers[i].session && now - peers[i].seen > LEASE_MS)
+            release(i);
+    }
+    struct sockaddr_in addr;
+    Packet p;
+    int n = net_receive(fd, &addr, &p, timeout);
+    if (n < 0 || !p.session)
+        return;
+    int i = p.index;
+    if (p.type == HELLO) {
+        register_peer(p, addr, count);
         return;
     }
-    limit.rlim_cur = limit.rlim_max == RLIM_INFINITY || limit.rlim_max >= (rlim_t)needed
-                         ? (rlim_t)needed
-                         : limit.rlim_max;
-    setrlimit(RLIMIT_NOFILE, &limit);
+    if (i < 0 || i >= count)
+        return;
+    Peer* peer = &peers[i];
+    if (peer->session != p.session || peer->addr.sin_port != addr.sin_port ||
+        peer->addr.sin_addr.s_addr != addr.sin_addr.s_addr)
+        return;
+    peer->seen = now_ms();
+    if (p.type == LEAVE) {
+        release(i);
+        return;
+    }
+    bool viewer = i >= world.actor_count;
+    uint32_t current = viewer ? frame_id : phase;
+    size_t size = viewer ? frame_size : snapshot_size;
+    const void* data = viewer ? (const void*)frame : snapshot;
+    bool available = viewer ? frame != NULL : active_phase && !peer->replied;
+    // Закрепляем кадр до получения последнего фрагмента медленным наблюдателем.
+    if (viewer && p.type == FETCH && frame && (p.generation != frame_id || p.offset)) {
+        if (!peer->frame || (!p.offset && p.generation == peer->frame_id)) {
+            free(peer->frame);
+            peer->frame = strdup(frame);
+            if (!peer->frame)
+                return;
+            peer->frame_size = frame_size;
+            peer->frame_id = frame_id;
+        }
+        data = peer->frame;
+        size = peer->frame_size;
+        current = peer->frame_id;
+    }
+    size_t bytes = 0;
+    if (result[0] && (!viewer || !available || (p.generation == current && !p.offset))) {
+        bytes = strlen(result);
+        memcpy(p.body, result, bytes);
+        p.type = BYE;
+    } else if (!viewer && !world.actors[i].running) {
+        const char* end = "Участник завершил игру";
+        bytes = strlen(end);
+        memcpy(p.body, end, bytes);
+        p.type = BYE;
+    } else if (!viewer && p.type == RESULT && n == sizeof(Reply)) {
+        // Повтор результата подтверждается без повторного применения.
+        if (active_phase && p.generation == phase && !peer->replied) {
+            memcpy(&peer->reply, p.body, sizeof(Reply));
+            peer->replied = true;
+        }
+        p.type = ACK;
+    } else if (p.type == FETCH && available && (p.generation != current || p.offset)) {
+        if (p.generation != current)
+            p.offset = 0;
+        if (p.offset >= size)
+            return;
+        bytes = size - p.offset;
+        if (bytes > CHUNK)
+            bytes = CHUNK;
+        memcpy(p.body, (const unsigned char*)data + p.offset, bytes);
+        p.total = (uint32_t)size;
+        p.generation = current;
+        p.type = DATA;
+    } else {
+        p.type = IDLE;
+    }
+    net_send(fd, &addr, &p, bytes);
 }
 
-size_t build_snapshot(void) {
-    SnapshotHeader header;
+static void server_wait(void* ctx, World* w, int ms) {
+    (void)ctx;
+    (void)w;
+    long deadline = now_ms() + ms;
+    do {
+        long left = deadline - now_ms();
+        service(left > 50 ? 50 : left > 0 ? (int)left : 0);
+    } while (!signals_stop_signal() && now_ms() < deadline);
+}
+static size_t build_snapshot(Command command) {
+    SnapshotHeader header = {.command = command, .tick = world.tick};
     header.formation = world.formation;
     header.cannon = world.cannon;
     header.aliens_alive = world.aliens_alive;
@@ -97,373 +183,90 @@ size_t build_snapshot(void) {
     return size;
 }
 
-void disconnect_participant(int index, const char* why) {
-    Link* link = &links[index];
-    char name[64];
-    actor_name(&world, index, name, sizeof(name));
-    close(link->fd);
-    link->fd = -1;
-    say("Клиент «%s» (%s) отключился: %s", name, link->addr, why);
-    if (game_started) {
-        world.outcome = OUTCOME_DISCONNECTED;
-    }
-}
-
-bool send_command(int index, Command command, const void* payload, size_t size) {
-    CommandHeader header = {command, world.tick};
-    if (!send_message2(links[index].fd, MSG_COMMAND, &header, sizeof(header), payload, size)) {
-        disconnect_participant(index, "ошибка передачи");
-        return false;
-    }
-    return true;
-}
-
-int free_slot(Role role) {
-    for (int i = 0; i < world.actor_count; i++) {
-        if ((Role)world.actors[i].kind == role && world.actors[i].running && links[i].fd < 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-void reject(int fd, const char* addr, Role role, const char* reason) {
-    Welcome welcome;
-    memset(&welcome, 0, sizeof(welcome));
-    welcome.accepted = false;
-    snprintf(welcome.reason, sizeof(welcome.reason), "%s", reason);
-    send_message(fd, MSG_WELCOME, &welcome, sizeof(welcome));
-    close(fd);
-    say("Отказ клиенту «%s» (%s): %s", actor_kind_name((ActorKind)role), addr, reason);
-}
-
-Welcome make_welcome(int index) {
-    Welcome welcome;
-    memset(&welcome, 0, sizeof(welcome));
-    welcome.accepted = true;
-    welcome.index = index;
-    welcome.cfg = world.cfg;
-    return welcome;
-}
-
-void accept_participant(int fd, const char* addr, Role role) {
-    int index = free_slot(role);
-    if (game_started || index < 0) {
-        char reason[128];
-        snprintf(reason, sizeof(reason), "свободных мест для роли «%s» нет", actor_kind_name((ActorKind)role));
-        reject(fd, addr, role, reason);
-        return;
-    }
-    Welcome welcome = make_welcome(index);
-    if (!send_message(fd, MSG_WELCOME, &welcome, sizeof(welcome))) {
-        close(fd);
-        return;
-    }
-    Link* link = &links[index];
-    ActorSlot* slot = &world.actors[index];
-    link->fd = fd;
-    link->received = 0;
-    snprintf(link->addr, sizeof(link->addr), "%s", addr);
-    snprintf(slot->client, sizeof(slot->client), "%s", addr);
-    slot->connections++;
-    char name[64];
-    actor_name(&world, index, name, sizeof(name));
-    say("Подключился клиент «%s» (%s), свободных мест: %d", name, addr, vacant_count());
-}
-
-int receive_packet(int fd, unsigned char* packet, size_t size, size_t* received) {
-    ssize_t n = recv(fd, packet + *received, size - *received, MSG_DONTWAIT);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        return 0;
-    }
-    if (n <= 0) {
-        return -1;
-    }
-    *received += (size_t)n;
-    return *received == size;
-}
-
-void handle_hello(int i) {
-    int fd = pending[i].fd;
-    char addr[24];
-    snprintf(addr, sizeof(addr), "%s", pending[i].addr);
-    Peer* peer = &pending[i];
-    int status = receive_packet(fd, peer->packet, sizeof(peer->packet), &peer->received);
-    if (status == 0) {
-        return;
-    }
-    peer->fd = -1;
-    MessageHeader header;
-    Hello hello;
-    memcpy(&header, peer->packet, sizeof(header));
-    memcpy(&hello, peer->packet + sizeof(header), sizeof(hello));
-    if (status > 0 && header.type == MSG_HELLO && header.size == sizeof(hello) &&
-        hello.role == ROLE_OBSERVER) {
-        Welcome welcome = make_welcome(-1);
-        if (spectators_join(fd, &welcome)) {
-            say("Подключился наблюдатель %s", addr);
-        }
-    } else if (status > 0 && header.type == MSG_HELLO && header.size == sizeof(hello) &&
-        (hello.role == ROLE_FORMATION || hello.role == ROLE_CANNON || hello.role == ROLE_ALIEN)) {
-        accept_participant(fd, addr, hello.role);
-    } else {
-        close(fd);
-    }
-}
-
-void accept_connection(void) {
-    int fd = accept(listen_fd, NULL, NULL);
-    if (fd < 0) {
-        return;
-    }
-    net_set_nodelay(fd);
-    for (int i = 0; i < MAX_PENDING; i++) {
-        if (pending[i].fd < 0) {
-            pending[i].received = 0;
-            pending[i].fd = fd;
-            net_peer_name(fd, pending[i].addr, sizeof(pending[i].addr));
-            return;
-        }
-    }
-    close(fd);
-}
-
-void handle_participant(int index) {
-    Link* link = &links[index];
-    int status = receive_packet(link->fd, link->packet, sizeof(link->packet), &link->received);
-    if (status == 0) {
-        return;
-    }
-    if (status < 0) {
-        disconnect_participant(index, "соединение закрыто");
-        return;
-    }
-    MessageHeader header;
-    memcpy(&header, link->packet, sizeof(header));
-    memcpy(&link->reply, link->packet + sizeof(header), sizeof(Reply));
-    link->received = 0;
-    if (!link->awaiting || link->replied || header.type != MSG_REPLY ||
-        header.size != sizeof(Reply) || link->reply.index != index) {
-        disconnect_participant(index, "ошибка протокола");
-        return;
-    }
-    link->replied = true;
-}
-
-void server_poll(int timeout_ms) {
-    struct pollfd fds[1 + MAX_PENDING + MAX_ACTORS + MAX_SPECTATORS];
-    int owner[1 + MAX_PENDING + MAX_ACTORS];
-    int count = 0;
-    fds[count].fd = listen_fd;
-    fds[count].events = POLLIN;
-    owner[count++] = 0;
-    for (int i = 0; i < MAX_PENDING; i++) {
-        if (pending[i].fd >= 0) {
-            fds[count].fd = pending[i].fd;
-            fds[count].events = POLLIN;
-            owner[count++] = 1 + i;
-        }
-    }
-    for (int i = 0; i < world.actor_count; i++) {
-        if (links[i].fd >= 0) {
-            fds[count].fd = links[i].fd;
-            fds[count].events = POLLIN;
-            owner[count++] = 1 + MAX_PENDING + i;
-        }
-    }
-    spectators_prepare(fds + count);
-    if (poll(fds, (nfds_t)(count + MAX_SPECTATORS), timeout_ms) <= 0) {
-        return;
-    }
-    spectators_service(fds + count);
-    for (int k = 0; k < count; k++) {
-        if ((fds[k].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
-            continue;
-        }
-        int who = owner[k];
-        if (who == 0) {
-            accept_connection();
-        } else if (who <= MAX_PENDING) {
-            if (pending[who - 1].fd >= 0) {
-                handle_hello(who - 1);
-            }
-        } else if (who <= MAX_PENDING + MAX_ACTORS) {
-            int index = who - 1 - MAX_PENDING;
-            if (links[index].fd >= 0) {
-                handle_participant(index);
-            }
-
-        }
-    }
-}
-
-long now_ms(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return now.tv_sec * 1000L + now.tv_nsec / 1000000L;
-}
-
-void server_wait(void* ctx, World* w, int ms) {
-    (void)ctx;
-    (void)w;
-    long deadline = now_ms() + ms;
-    do {
-        long left = deadline - now_ms();
-        server_poll(left > 0 ? (int)left : 0);
-    } while (now_ms() < deadline && signals_stop_signal() == 0);
-}
-
-int waiting_count(void) {
-    int count = 0;
-    for (int i = 0; i < world.actor_count; i++) {
-        if (world.actors[i].running && links[i].awaiting && !links[i].replied) {
-            count++;
-        }
-    }
-    return count;
-}
-
 void apply_reply(int index, const Reply* reply) {
     ActorSlot* slot = &world.actors[index];
     switch (slot->kind) {
-        case ACTOR_FORMATION:
-            world.formation = reply->state.formation;
-            break;
-        case ACTOR_CANNON:
-            world.cannon = reply->state.cannon;
-            break;
-        case ACTOR_ALIEN:
-            world.aliens[slot->alien_index] = reply->state.alien;
-            break;
+    case ACTOR_FORMATION:
+        world.formation = reply->state.formation;
+        break;
+    case ACTOR_CANNON:
+        world.cannon = reply->state.cannon;
+        break;
+    case ACTOR_ALIEN:
+        world.aliens[slot->alien_index] = reply->state.alien;
+        break;
     }
     stats_add(&world.stats, &reply->stats);
+    for (int j = 0; j < reply->event_count && j < 2; j++)
+        events_append(&world.events, &reply->events[j]);
     slot->phases++;
 }
 
-bool server_run_phase(void* ctx, World* w, Command command) {
+static bool server_run_phase(void* ctx, World* w, Command command) {
     (void)ctx;
-    (void)w;
-    size_t phase_size;
-    const void* phase_payload;
-    if (world.outcome != OUTCOME_RUNNING) {
-        return false;
-    }
-    if (command == COMMAND_PLAN) {
-        phase_size = build_snapshot();
-        phase_payload = snapshot;
-    } else {
-        phase_payload = &world.formation;
-        phase_size = sizeof(world.formation);
-    }
-    for (int i = 0; i < world.actor_count; i++) {
-        Link* link = &links[i];
-        link->awaiting = world.actors[i].running;
-        link->replied = false;
-        if (link->awaiting && link->fd >= 0) {
-            send_command(i, command, phase_payload, phase_size);
-        }
-    }
-    while (waiting_count() > 0) {
-        if (signals_stop_signal() != 0) {
+    phase++;
+    snapshot_size = build_snapshot(command);
+    active_phase = true;
+    for (int i = 0; i < w->actor_count; i++)
+        peers[i].replied = false;
+    for (;;) {
+        int i = 0;
+        while (i < w->actor_count && (!w->actors[i].running || peers[i].replied))
+            i++;
+        if (i == w->actor_count)
+            break;
+        if (signals_stop_signal()) {
+            active_phase = false;
             return false;
         }
-        if (world.outcome != OUTCOME_RUNNING) {
-            return false;
-        }
-        server_poll(POLL_SLICE_MS);
+        service(50);
     }
-    for (int i = 0; i < world.actor_count; i++) {
-        if (links[i].awaiting) {
-            apply_reply(i, &links[i].reply);
-            links[i].awaiting = false;
-        }
-    }
+    active_phase = false;
+    for (int i = 0; i < w->actor_count; i++)
+        if (w->actors[i].running)
+            apply_reply(i, &peers[i].reply);
     return true;
 }
 
-void server_stop_actor(void* ctx, World* w, int index) {
+static void server_stop_actor(void* ctx, World* w, int i) {
     (void)ctx;
-    (void)w;
-    ActorSlot* slot = &world.actors[index];
-    if (!slot->running) {
-        return;
-    }
-    char name[64];
-    actor_name(&world, index, name, sizeof(name));
-    if (links[index].fd >= 0) {
-        CommandHeader header = {COMMAND_STOP, world.tick};
-        send_message(links[index].fd, MSG_COMMAND, &header, sizeof(header));
-        close(links[index].fd);
-        links[index].fd = -1;
-        say("Клиенту «%s» (%s) отправлена команда завершения", name, links[index].addr);
-    }
-    slot->running = false;
-    slot->stop_tick = world.tick;
-    world.actors_running--;
+    w->actors[i].running = false;
+    w->actors[i].stop_tick = w->tick;
+    w->actors_running--;
 }
 
-void server_publish(void* ctx, World* w) {
+static void server_publish(void* ctx, World* w) {
     (void)ctx;
-    render_field(stdout, w);
-    spectators_publish(w);
+    free(frame);
+    frame = spectator_frame(w, &frame_size);
+    if (!frame) {
+        perror("spectator_frame");
+        exit(EXIT_FAILURE);
+    }
+    frame_id++;
+    printf("Поле обновлено: такт %d, счёт %d, пришельцев %d\n", w->tick, w->score, w->aliens_alive);
+    for (int i = 0; i < w->events.count; i++)
+        if (w->events.items[i].source == EVENT_SOURCE_FIELD)
+            puts(w->events.items[i].text);
 }
-
-bool wait_participants(void) {
-    say("Ожидание клиентов: si-formation, si-cannon и %d si-alien", world.alien_count);
-    while (vacant_count() > 0) {
-        if (signals_stop_signal() != 0) {
-            return false;
-        }
-        server_poll(POLL_SLICE_MS);
-    }
-    return true;
-}
-
-void shutdown_clients(const char* reason) {
-    Bye bye;
-    memset(&bye, 0, sizeof(bye));
-    snprintf(bye.reason, sizeof(bye.reason), "%s", reason);
-    int closed = 0;
-    for (int i = 0; i < world.actor_count; i++) {
-        if (links[i].fd >= 0) {
-            send_message(links[i].fd, MSG_BYE, &bye, sizeof(bye));
-            say("Клиенту %s отправлено уведомление о завершении", links[i].addr);
-            close(links[i].fd);
-            links[i].fd = -1;
-            closed++;
-        }
-    }
-    for (int i = 0; i < MAX_PENDING; i++) {
-        if (pending[i].fd >= 0) {
-            close(pending[i].fd);
-            pending[i].fd = -1;
-            closed++;
-        }
-    }
-    if (listen_fd >= 0) {
-        close(listen_fd);
-    }
-    say("Сервер завершает работу: закрыто соединений с клиентами: %d", closed);
-}
-
 const char* outcome_line(Outcome outcome) {
     switch (outcome) {
-        case OUTCOME_VICTORY:
-            return "победа — все пришельцы уничтожены";
-        case OUTCOME_CANNON_DESTROYED:
-            return "поражение — пушка уничтожена";
-        case OUTCOME_INVASION:
-            return "поражение — пришельцы достигли нижней границы";
-        case OUTCOME_TIMEOUT:
-            return "исчерпано предельное число тактов";
-        case OUTCOME_INTERRUPTED:
-            return "игра прервана (SIGINT)";
-        case OUTCOME_TERMINATED:
-            return "игра остановлена сигналом (SIGTERM или SIGHUP)";
-        case OUTCOME_DISCONNECTED:
-            return "обрыв связи с участником";
-        case OUTCOME_RUNNING:
-            break;
+    case OUTCOME_VICTORY:
+        return "победа — все пришельцы уничтожены";
+    case OUTCOME_CANNON_DESTROYED:
+        return "поражение — пушка уничтожена";
+    case OUTCOME_INVASION:
+        return "поражение — пришельцы достигли нижней границы";
+    case OUTCOME_TIMEOUT:
+        return "исчерпано предельное число тактов";
+    case OUTCOME_INTERRUPTED:
+        return "игра прервана (SIGINT)";
+    case OUTCOME_TERMINATED:
+        return "игра остановлена сигналом (SIGTERM или SIGHUP)";
+    case OUTCOME_DISCONNECTED:
+        return "обрыв связи с участником";
+    case OUTCOME_RUNNING:
+        break;
     }
     return "игра не завершена";
 }
@@ -474,8 +277,8 @@ int main(int argc, char** argv) {
         return EXIT_SUCCESS;
     }
     if (argc < 3) {
-        fprintf(stderr, "Использование: %s <IP> <порт> [параметры]; справка: %s --help\n",
-                argv[0], argv[0]);
+        fprintf(stderr, "Использование: %s <IP> <порт> [параметры]; справка: %s --help\n", argv[0],
+                argv[0]);
         return EXIT_FAILURE;
     }
     const char* host = argv[1];
@@ -484,59 +287,59 @@ int main(int argc, char** argv) {
     Config cfg;
     config_set_defaults(&cfg);
     switch (config_parse(&cfg, argc - 2, argv + 2)) {
-        case CONFIG_HELP:
-            config_print_usage(argv[0]);
-            return EXIT_SUCCESS;
-        case CONFIG_ERROR:
-            fprintf(stderr, "Справка: %s --help\n", argv[0]);
-            return EXIT_FAILURE;
-        case CONFIG_OK:
-            break;
+    case CONFIG_HELP:
+        config_print_usage(argv[0]);
+        return EXIT_SUCCESS;
+    case CONFIG_ERROR:
+        fprintf(stderr, "Справка: %s --help\n", argv[0]);
+        return EXIT_FAILURE;
+    case CONFIG_OK:
+        break;
     }
 
     signals_setup();
-    spectators_init();
-    for (int i = 0; i < MAX_ACTORS; i++) {
-        links[i].fd = -1;
-    }
-    for (int i = 0; i < MAX_PENDING; i++) {
-        pending[i].fd = -1;
-    }
+    setvbuf(stdout, NULL, _IOLBF, 0);
     world_init(&world, &cfg);
-    for (int i = 0; i < world.actor_count; i++) {
+    for (int i = 0; i < world.actor_count; i++)
         world.actors[i].running = true;
-    }
     world.actors_running = world.actor_count;
-    raise_fd_limit(world.actor_count + MAX_PENDING + MAX_SPECTATORS + 32);
-
-    listen_fd = net_listen(host, port);
-    if (listen_fd < 0) {
+    fd = net_open(host, port, true);
+    if (fd < 0)
         return EXIT_FAILURE;
-    }
-    printf("Сервер Space Invaders (TCP)\n");
+    printf("Сервер UDP слушает %s:%s\n", host, port);
     config_print(&cfg, stdout);
-    say("Сервер слушает %s:%s", host, port);
-
-    Backend backend = {NULL, server_run_phase, server_stop_actor, server_publish, server_wait};
-    if (!wait_participants()) {
-        world.outcome = signals_stop_signal() == SIGINT ? OUTCOME_INTERRUPTED : OUTCOME_TERMINATED;
-        say("Ожидание клиентов прервано, игра не началась");
-        spectators_finish("Сервер остановлен до начала игры");
-        shutdown_clients("сервер остановлен до начала игры");
-        return outcome_exit_code(world.outcome);
+    printf("Ожидание строя, пушки и %d пришельцев\n", world.alien_count);
+    for (;;) {
+        int i = 0;
+        while (i < world.actor_count && peers[i].session)
+            i++;
+        if (i == world.actor_count || signals_stop_signal())
+            break;
+        service(50);
     }
-    game_started = true;
-    clock_gettime(CLOCK_MONOTONIC, &world.started_at);
-    say("Все участники подключены, игра начинается");
-
-    field_run(&world, &backend);
-
-    say("Игра завершена на такте %d: %s, счёт %d", world.tick, outcome_line(world.outcome),
-        world.score);
-    char result[256];
-    snprintf(result, sizeof(result), "Игра завершена на такте %d: %s, счёт %d",
-             world.tick, outcome_line(world.outcome), world.score);
-    spectators_finish(result);
-    shutdown_clients("игра завершена");
+    if (!signals_stop_signal()) {
+        clock_gettime(CLOCK_MONOTONIC, &world.started_at);
+        Backend backend = {NULL, server_run_phase, server_stop_actor, server_publish, server_wait};
+        field_run(&world, &backend);
+    } else {
+        world.outcome = signals_stop_signal() == SIGINT ? OUTCOME_INTERRUPTED : OUTCOME_TERMINATED;
+    }
+    snprintf(result, sizeof(result), "Игра завершена на такте %d: %s, счёт %d", world.tick,
+             outcome_line(world.outcome), world.score);
+    puts(result);
+    long until = now_ms() + 3000;
+    while (now_ms() < until) {
+        int count = world.actor_count + MAX_SPECTATORS;
+        int i = 0;
+        while (i < count && !peers[i].session)
+            i++;
+        if (i == count)
+            break;
+        service(50);
+    }
+    for (int i = world.actor_count; i < world.actor_count + MAX_SPECTATORS; i++)
+        free(peers[i].frame);
+    free(frame);
+    close(fd);
     return outcome_exit_code(world.outcome);
 }

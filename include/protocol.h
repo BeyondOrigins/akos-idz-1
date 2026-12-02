@@ -1,84 +1,48 @@
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
-
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-
 #include "world.h"
+#include <netinet/in.h>
+#include <stddef.h>
 
-#define MAX_MESSAGE_SIZE (4u << 20)
+#define CHUNK 1024
+#define MAX_SPECTATORS 64
+#define LEASE_MS 1800
 
-typedef enum {
-    MSG_HELLO = 1,
-    MSG_WELCOME,
-    MSG_COMMAND,
-    MSG_REPLY,
-    MSG_BYE,
-    MSG_FRAME,
-} MessageType;
-
-typedef enum {
-    ROLE_FORMATION = ACTOR_FORMATION,
-    ROLE_CANNON = ACTOR_CANNON,
-    ROLE_ALIEN = ACTOR_ALIEN,
-    ROLE_OBSERVER,
-} Role;
-
+typedef enum { HELLO = 1, FETCH, RESULT, LEAVE, WELCOME, BUSY, IDLE, DATA, ACK, BYE } Message;
+typedef enum { ROLE_OBSERVER = ACTOR_ALIEN + 1 } ObserverRole;
 typedef struct {
-    uint32_t type;
-    uint32_t size;
-} MessageHeader;
-
-typedef struct {
-    Role role;
-} Hello;
-
-typedef struct {
-    bool accepted;
-    int index;
-    Config cfg;
-    char reason[128];
-} Welcome;
+    uint32_t magic, type, session, request, generation, offset, total;
+    int32_t index, role;
+    unsigned char body[CHUNK];
+} Packet;
 
 typedef struct {
     Command command;
     int tick;
-} CommandHeader;
-
-typedef struct {
     Formation formation;
     Cannon cannon;
-    int aliens_alive;
-    int shot_count;
+    int aliens_alive, shot_count;
 } SnapshotHeader;
 
+#define SNAPSHOT_CAP                                                                               \
+    (sizeof(SnapshotHeader) + sizeof(Alien) * MAX_ALIENS + sizeof(Projectile) * MAX_SHOTS +        \
+     MAX_CELLS)
 typedef struct {
-    int index;
     Stats stats;
     union {
         Formation formation;
         Cannon cannon;
         Alien alien;
     } state;
+    int event_count;
+    Event events[2];
 } Reply;
 
-typedef struct {
-    char reason[128];
-} Bye;
-
-int net_listen(const char* host, const char* port);
-int net_connect(const char* host, const char* port);
-void net_peer_name(int fd, char* buf, size_t size);
-void net_set_nodelay(int fd);
-
-bool write_all(int fd, const void* buf, size_t size);
-bool read_exact(int fd, void* buf, size_t size);
-bool skip_bytes(int fd, size_t size);
-
-bool send_message(int fd, MessageType type, const void* payload, size_t size);
-bool send_message2(int fd, MessageType type, const void* first, size_t first_size,
-                   const void* second, size_t second_size);
-bool receive_header(int fd, MessageHeader* header);
-
+int net_open(const char* host, const char* port, bool server);
+long now_ms(void);
+bool net_send(int fd, const struct sockaddr_in* peer, Packet* packet, size_t size);
+int net_receive(int fd, struct sockaddr_in* peer, Packet* packet, int timeout);
+typedef bool (*Consumer)(int index, const Config* cfg, const unsigned char* data, size_t size,
+                         Reply* reply);
+int client_run(int argc, char** argv, int role, Consumer consume);
 #endif
